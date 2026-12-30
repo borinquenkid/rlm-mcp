@@ -77,19 +77,29 @@ impl SubMcpOrchestrator {
                 .collect();
             let command = sub.command.replace("$HOME", &home_dir);
 
-            println!("🚀 Starting sub-server: {} ({} {:?})", name, command, args);
+            eprintln!("🚀 Starting sub-server: {} ({} {:?})", name, command, args);
 
-            let mut _child = Command::new(command)
+            match Command::new(&command)
                 .args(&args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .expect("Failed to spawn sub-server");
-                
-            println!("✅ Sub-server {} initialized.", name);
+            {
+                Ok(_) => eprintln!("✅ Sub-server {} initialized.", name),
+                Err(e) => eprintln!("⚠️ Skipping sub-server {} ({}): {}", name, command, e),
+            }
         }
     }
+}
+
+/// RLM_BASE_URL points at any OpenAI-compatible service (Claude, Gemini); unset means local Ollama.
+fn hosted_url() -> Option<String> {
+    std::env::var("RLM_BASE_URL").ok().filter(|v| !v.is_empty())
+}
+
+fn default_model() -> String {
+    std::env::var("RLM_MODEL").unwrap_or_else(|_| "llama3.2:1b".to_string())
 }
 
 pub struct RlmHandler {
@@ -116,8 +126,8 @@ impl ServerHandler for RlmHandler {
                 },
                 "model_name": {
                     "type": "string",
-                    "description": "The name of the local model to use (default: llama3.2:3b).",
-                    "default": "llama3.2:3b"
+                    "description": "The name of the local model to use (default: llama3.2:1b).",
+                    "default": default_model()
                 },
                 "environment": {
                     "type": "string",
@@ -167,19 +177,6 @@ impl ServerHandler for RlmHandler {
                 output_schema: None,
                 title: Some("Sync Codebase".to_string()),
             }, Tool {
-                name: "self_update".to_string(),
-                description: Some("Update rlm-mcp to the latest version from GitHub.".to_string()),
-                input_schema: serde_json::from_value(json!({
-                    "type": "object",
-                    "properties": {}
-                })).unwrap(),
-                annotations: None,
-                execution: None,
-                icons: vec![],
-                meta: None,
-                output_schema: None,
-                title: Some("Self Update".to_string()),
-            }, Tool {
                 name: "system_status".to_string(),
                 description: Some("Check the current hardware and system status.".to_string()),
                 input_schema: serde_json::from_value(json!({
@@ -201,29 +198,6 @@ impl ServerHandler for RlmHandler {
         params: CallToolRequestParams,
         _runtime: Arc<dyn McpServer>,
     ) -> Result<CallToolResult, CallToolError> {
-        if params.name == "self_update" {
-            let status = Command::new("cargo")
-                .arg("install")
-                .arg("--git")
-                .arg("https://github.com/borinquenkid/rlm-mcp")
-                .arg("--force")
-                .status()
-                .map_err(|e| CallToolError::new(RpcError::internal_error().with_message(format!("Update failed: {}", e))))?;
-            
-            let message = if status.success() {
-                "Successfully updated to the latest version. Please restart the server."
-            } else {
-                "Update failed. Please check your internet connection and permissions."
-            };
-            
-            return Ok(CallToolResult {
-                content: vec![ContentBlock::TextContent(TextContent::new(message.to_string(), None, None))],
-                is_error: None,
-                meta: None,
-                structured_content: None,
-            });
-        }
-
         if params.name == "system_status" {
             let detector = SystemDetector::new();
             let status_text = format!(
@@ -253,7 +227,7 @@ impl ServerHandler for RlmHandler {
             );
 
             // Use the lighter model for the sync scan
-            return self.call_bridge(&sync_prompt, "llama3.2:3b", "local", Some(project_id)).await;
+            return self.call_bridge(&sync_prompt, &default_model(), "local", Some(project_id)).await;
         }
 
         if params.name != "rlm_completion" {
@@ -263,20 +237,29 @@ impl ServerHandler for RlmHandler {
         let args = params.arguments.unwrap_or_default();
         let prompt = args.get("prompt").and_then(|v| v.as_str()).ok_or_else(|| CallToolError::new(RpcError::invalid_params()))?;
         let project_id = args.get("project_id").and_then(|v| v.as_str());
-        let model_name = args.get("model_name").and_then(|v| v.as_str()).unwrap_or("llama3.2:3b");
+        let model_name = args.get("model_name").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(default_model);
         let environment = args.get("environment").and_then(|v| v.as_str()).unwrap_or("local");
 
-        self.call_bridge(prompt, model_name, environment, project_id).await
+        self.call_bridge(prompt, &model_name, environment, project_id).await
     }
 }
 
 impl RlmHandler {
     async fn call_bridge(&self, prompt: &str, model_name: &str, environment: &str, project_id: Option<&str>) -> Result<CallToolResult, CallToolError> {
         // Call the Python bridge
+        PythonManager::new()
+            .ensure_ready()
+            .map_err(|e| CallToolError::new(RpcError::internal_error().with_message(e)))?;
+        let dir = python::bridge_dir()
+            .map_err(|e| CallToolError::new(RpcError::internal_error().with_message(e)))?;
         let mut child = Command::new("uv")
             .arg("run")
+            .arg("--no-sync") // never install from the server
+            .arg("--project")
+            .arg(&dir)
             .arg("python")
-            .arg("rlm_bridge.py")
+            .arg(dir.join("rlm_bridge.py"))
+            .current_dir(&self.workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -286,7 +269,7 @@ impl RlmHandler {
         let input = json!({
             "prompt": prompt,
             "model_name": model_name,
-            "base_url": "http://localhost:11434/v1",
+            "base_url": hosted_url().unwrap_or_else(|| "http://localhost:11434/v1".to_string()),
             "environment": environment,
             "project_id": project_id,
             "workspace_root": self.workspace_root
@@ -338,13 +321,13 @@ fn find_workspace_root() -> Option<PathBuf> {
 
 #[tokio::main]
 async fn main() -> SdkResult<()> {
-    println!("Initializing rlm-mcp...");
+    eprintln!("Initializing rlm-mcp...");
     
     let workspace_root = find_workspace_root().unwrap_or_else(|| {
-        println!("No .mcp workspace found, using current directory.");
+        eprintln!("No .mcp workspace found, using current directory.");
         std::env::current_dir().unwrap()
     });
-    println!("Workspace root: {:?}", workspace_root);
+    eprintln!("Workspace root: {:?}", workspace_root);
 
     // 0. Load Sub-MCPs (Inception)
     if let Some(orchestrator) = SubMcpOrchestrator::load(&workspace_root) {
@@ -353,24 +336,20 @@ async fn main() -> SdkResult<()> {
 
     // 1. Detect Hardware & OS
     let detector = SystemDetector::new();
-    println!("Detected: {} on {}", detector.arch(), detector.platform());
-    println!("Total Memory: {:.2} GB", detector.total_memory_gb());
+    eprintln!("Detected: {} on {}", detector.arch(), detector.platform());
+    eprintln!("Total Memory: {:.2} GB", detector.total_memory_gb());
 
-    // 2. Automated Setup
-    let ollama = OllamaManager::new();
-    let python = PythonManager::new();
-
-    if let Err(e) = ollama.ensure_ready("deepseek-r1:7b").await {
-        eprintln!("Ollama setup failed: {}", e);
-        return Ok(());
+    // 2. Check what install.sh set up. A problem is reported, and the server still starts.
+    if hosted_url().is_none() {
+        if let Err(e) = OllamaManager::new().ensure_ready().await {
+            eprintln!("Ollama not ready: {}", e);
+        }
+    }
+    if let Err(e) = PythonManager::new().ensure_ready() {
+        eprintln!("Python not ready: {}", e);
     }
 
-    if let Err(e) = python.ensure_ready() {
-        eprintln!("Python setup failed: {}", e);
-        return Ok(());
-    }
-
-    println!("rlm-mcp is ready!");
+    eprintln!("rlm-mcp is ready!");
 
     // 3. MCP Server Setup
     let server_details = InitializeResult {
@@ -403,7 +382,7 @@ async fn main() -> SdkResult<()> {
         message_observer: None,
     });
 
-    println!("Starting MCP server on stdio...");
+    eprintln!("Starting MCP server on stdio...");
     server.start().await.map_err(|e| {
         eprintln!("Server error: {}", e);
         e

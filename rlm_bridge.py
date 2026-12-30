@@ -1,4 +1,5 @@
 import sys
+import contextlib
 import json
 import os
 import logging
@@ -12,13 +13,13 @@ console = Console(stderr=True)
 
 # Configure logging to use RichHandler on stderr with DEBUG level
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=logging.INFO,
     format="%(message)s",
     datefmt="[%X]",
     handlers=[RichHandler(console=console, rich_tracebacks=True)]
 )
 logger = logging.getLogger("rlm_bridge")
-logger.setLevel(logging.DEBUG)
+logger.setLevel(logging.INFO)
 
 def transform_paths(obj, root_path, to_relative=True):
     """Recursively transforms absolute paths to relative or vice versa."""
@@ -101,14 +102,18 @@ def run_rlm(prompt, model_name, base_url, environment="local", project_id=None, 
         # Load dynamic drivers
         custom_tools = load_drivers(workspace_root)
         
-        # ... (rest of function)
+        # Build an enhanced prompt that includes previous reasoning
+        enhanced_prompt = prompt
+        if previous_knowledge:
+            logger.info("📚 Loading existing knowledge into context...")
+            enhanced_prompt = f"Previous Knowledge about this project: {json.dumps(previous_knowledge)}\n\nUser Query: {prompt}"
         
         rlm = RLM(
             backend="openai",
             backend_kwargs={
                 "model_name": model_name,
                 "base_url": base_url,
-                "api_key": "ollama",
+                "api_key": os.environ.get("RLM_API_KEY") or "ollama",
                 "stream": True
             },
             environment=environment,
@@ -162,7 +167,7 @@ if __name__ == "__main__":
         input_data = json.loads(input_raw)
         
         prompt = input_data.get("prompt")
-        model_name = input_data.get("model_name", "llama3.2:3b") # Default to lighter model
+        model_name = input_data.get("model_name", "llama3.2:1b") # Default to lighter model
         base_url = input_data.get("base_url", "http://localhost:11434/v1")
         env = input_data.get("environment", "local")
         project_id = input_data.get("project_id")
@@ -179,7 +184,9 @@ if __name__ == "__main__":
             print(json.dumps({"status": "error", "message": "No prompt provided"}))
             sys.exit(1)
 
-        result = run_rlm(prompt, model_name, base_url, env, project_id, workspace_root)
+        # stdout carries only the JSON reply; the library's progress output goes to stderr
+        with contextlib.redirect_stdout(sys.stderr):
+            result = run_rlm(prompt, model_name, base_url, env, project_id, workspace_root)
         signal.alarm(0) # Cancel alarm
         print(json.dumps(result))
 
